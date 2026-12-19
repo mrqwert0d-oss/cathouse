@@ -1,0 +1,568 @@
+name: Build Cat Wallpaper
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Generate project
+        run: |
+          mkdir -p app/src/main/java/com/cats/home app/src/main/res/xml
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "CatHouse"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+          android {
+              namespace = "com.cats.home"
+              compileSdk = 34
+              defaultConfig { applicationId = "com.cats.home"; minSdk = 26; targetSdk = 34; versionCode = 1; versionName = "1.0" }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-feature android:name="android.software.live_wallpaper" android:required="true" />
+              <application android:label="بيت القطط" android:icon="@android:drawable/sym_def_app_icon">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".CatService" android:exported="true" android:label="بيت القطط"
+                      android:permission="android.permission.BIND_WALLPAPER">
+                      <intent-filter><action android:name="android.service.wallpaper.WallpaperService" /></intent-filter>
+                      <meta-data android:name="android.service.wallpaper" android:resource="@xml/wallpaper" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/res/xml/wallpaper.xml <<'EOF'
+          <wallpaper xmlns:android="http://schemas.android.com/apk/res/android" />
+          EOF
+          cat > app/src/main/java/com/cats/home/MainActivity.kt <<'EOF'
+          package com.cats.home
+
+          import android.app.Activity
+          import android.app.WallpaperManager
+          import android.content.ComponentName
+          import android.content.Intent
+          import android.graphics.Color
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.view.View
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val l = LinearLayout(this)
+                  l.orientation = LinearLayout.VERTICAL
+                  l.gravity = Gravity.CENTER
+                  l.setPadding(60, 60, 60, 60)
+                  l.setBackgroundColor(Color.parseColor("#FFF6E5"))
+                  l.layoutDirection = View.LAYOUT_DIRECTION_RTL
+                  val t = TextView(this)
+                  t.text = "🐱 بيت القطط\n\n٥ قطط بتاكل وتشرب وتنام وترقص على شاشتك الرئيسية\n\n"
+                  t.textSize = 20f
+                  t.gravity = Gravity.CENTER
+                  t.setTextColor(Color.parseColor("#4A3A2A"))
+                  val bt = Button(this)
+                  bt.text = "تعيين كخلفية"
+                  bt.setOnClickListener {
+                      try {
+                          startActivity(Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER)
+                              .putExtra(WallpaperManager.EXTRA_LIVE_WALLPAPER_COMPONENT, ComponentName(this, CatService::class.java)))
+                      } catch (e: Exception) {
+                          startActivity(Intent(WallpaperManager.ACTION_LIVE_WALLPAPER_CHOOSER))
+                      }
+                  }
+                  l.addView(t)
+                  l.addView(bt)
+                  setContentView(l)
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/cats/home/CatService.kt <<'EOF'
+          package com.cats.home
+
+          import android.graphics.*
+          import android.media.AudioFormat
+          import android.media.AudioManager
+          import android.media.AudioTrack
+          import android.os.Handler
+          import android.os.Looper
+          import android.service.wallpaper.WallpaperService
+          import android.view.MotionEvent
+          import android.view.SurfaceHolder
+          import kotlin.math.*
+          import kotlin.random.Random
+
+          private const val TAU = 6.2831855f
+
+          class Cat(val id: Int, val body: Int, val dark: Int, val light: Int) {
+              var x = 0f; var y = 0f; var tx = 0f; var ty = 0f
+              var hunger = Random.nextFloat() * 0.5f
+              var thirst = Random.nextFloat() * 0.5f
+              var sleepy = Random.nextFloat() * 0.5f
+              // 0 idle, 1 walk, 2 eat, 3 drink, 4 sleep, 5 dance, 6 inside house
+              var mode = 0; var goal = 0
+              var dir = 1f; var t = Random.nextFloat() * 10f
+              var wait = 1f; var love = 0f
+          }
+
+          class CatService : WallpaperService() {
+              override fun onCreateEngine(): Engine = CatEngine()
+
+              inner class CatEngine : Engine() {
+                  private val h = Handler(Looper.getMainLooper())
+                  private var W = 1080f
+                  private var H = 2400f
+                  private var vis = false
+                  private var last = 0L
+                  private var inited = false
+                  private var music = false
+                  private var mt = 0f
+                  private var track: AudioTrack? = null
+                  private var drag: Cat? = null
+                  private var moved = false
+                  private var dx0 = 0f
+                  private var dy0 = 0f
+                  private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+                  private val s: Float get() = W * 0.09f
+                  private val cats = listOf(
+                      Cat(0, 0xFFE8892B.toInt(), 0xFFB5601A.toInt(), 0xFFFFE3BE.toInt()),
+                      Cat(1, 0xFF9A9CA6.toInt(), 0xFF6B6D78.toInt(), 0xFFE4E5EA.toInt()),
+                      Cat(2, 0xFF33303A.toInt(), 0xFF1C1A21.toInt(), 0xFF6A6672.toInt()),
+                      Cat(3, 0xFFF3EEE6.toInt(), 0xFFCFC4B4.toInt(), 0xFFFFFFFF.toInt()),
+                      Cat(4, 0xFFB78659.toInt(), 0xFF8A5E37.toInt(), 0xFFE9CFAE.toInt())
+                  )
+                  private val loop = object : Runnable {
+                      override fun run() { tick(); if (vis) h.postDelayed(this, 33) }
+                  }
+
+                  override fun onCreate(sh: SurfaceHolder) { super.onCreate(sh); setTouchEventsEnabled(true) }
+
+                  override fun onSurfaceChanged(hd: SurfaceHolder, fmt: Int, w: Int, hh: Int) {
+                      super.onSurfaceChanged(hd, fmt, w, hh)
+                      W = w.toFloat(); H = hh.toFloat()
+                      if (!inited) {
+                          for (c in cats) {
+                              c.x = W * (0.1f + 0.8f * Random.nextFloat()); c.y = H * (0.5f + 0.3f * Random.nextFloat())
+                              c.tx = c.x; c.ty = c.y; c.wait = Random.nextFloat() * 3f
+                          }
+                          inited = true
+                      }
+                  }
+
+                  override fun onVisibilityChanged(v: Boolean) {
+                      vis = v
+                      h.removeCallbacks(loop)
+                      if (v) { last = 0L; h.post(loop) } else if (music) toggleMusic()
+                  }
+
+                  override fun onDestroy() { vis = false; h.removeCallbacks(loop); stopAudio(); super.onDestroy() }
+
+                  private fun fx(i: Int) = W * (0.13f + 0.185f * i)
+
+                  private fun f(c: Int) { p.style = Paint.Style.FILL; p.color = c; p.shader = null }
+                  private fun st(c: Int, w: Float) { p.style = Paint.Style.STROKE; p.color = c; p.strokeWidth = w; p.strokeCap = Paint.Cap.ROUND; p.shader = null }
+
+                  // ---------- logic ----------
+                  private fun tick() {
+                      val now = System.nanoTime()
+                      var dt = if (last == 0L) 0.033f else (now - last) / 1e9f
+                      last = now
+                      if (dt > 0.1f) dt = 0.1f
+                      if (!inited) return
+                      if (music) { mt += dt; if (mt > 60f) toggleMusic() }
+                      for (c in cats) update(c, dt)
+                      draw()
+                  }
+
+                  private fun rest(c: Cat) { c.mode = 0; c.wait = 1.5f + Random.nextFloat() * 3f }
+
+                  private fun update(c: Cat, dt: Float) {
+                      c.t += dt
+                      if (c.love > 0f) c.love -= dt
+                      if (c === drag) return
+                      if (c.mode != 4) c.sleepy = min(1f, c.sleepy + 0.004f * dt)
+                      if (c.mode != 2) c.hunger = min(1f, c.hunger + 0.006f * dt)
+                      if (c.mode != 3) c.thirst = min(1f, c.thirst + 0.007f * dt)
+                      when (c.mode) {
+                          2 -> { c.hunger -= 0.12f * dt; if (c.hunger <= 0f) { c.hunger = 0f; rest(c) } }
+                          3 -> { c.thirst -= 0.15f * dt; if (c.thirst <= 0f) { c.thirst = 0f; rest(c) } }
+                          4 -> { c.sleepy -= 0.06f * dt; if (c.sleepy <= 0f) { c.sleepy = 0f; rest(c) } }
+                          6 -> { c.wait -= dt; if (c.wait <= 0f) { c.x = W * 0.4f; c.y = H * 0.32f; rest(c) } }
+                          0 -> { c.wait -= dt; if (c.wait <= 0f) decide(c) }
+                          1, 5 -> walkTo(c, dt)
+                      }
+                  }
+
+                  private fun walkTo(c: Cat, dt: Float) {
+                      val ddx = c.tx - c.x
+                      val ddy = c.ty - c.y
+                      val d = hypot(ddx, ddy)
+                      if (d < 6f) { if (c.mode == 1) arrive(c); return }
+                      val k = min(1f, W * 0.16f * dt / d)
+                      c.x += ddx * k; c.y += ddy * k
+                      if (abs(ddx) > 4f) c.dir = if (ddx > 0f) 1f else -1f
+                  }
+
+                  private fun arrive(c: Cat) {
+                      when (c.goal) {
+                          2, 3, 4 -> { c.mode = c.goal; c.dir = 1f }
+                          6 -> { c.mode = 6; c.wait = 5f + Random.nextFloat() * 7f }
+                          7 -> { c.mode = 0; c.wait = 8f + Random.nextFloat() * 8f }
+                          else -> { c.mode = 0; c.wait = 1f + Random.nextFloat() * 3f }
+                      }
+                  }
+
+                  private fun go(c: Cat, g: Int, i: Int) {
+                      if (c.mode == 6) { c.x = W * 0.4f; c.y = H * 0.32f }
+                      c.goal = g
+                      when (g) {
+                          2 -> { c.tx = fx(i) - s * 0.9f; c.ty = H * 0.40f + s * 0.45f }
+                          3 -> { c.tx = fx(i) - s * 0.9f; c.ty = H * 0.47f + s * 0.45f }
+                          else -> { c.tx = fx(i); c.ty = H * 0.90f }
+                      }
+                      c.mode = 1
+                  }
+
+                  private fun decide(c: Cat) {
+                      val mx = max(c.hunger, max(c.thirst, c.sleepy))
+                      if (mx > 0.7f) {
+                          if (mx == c.hunger) go(c, 2, c.id) else if (mx == c.thirst) go(c, 3, c.id) else go(c, 4, c.id)
+                          return
+                      }
+                      val r = Random.nextFloat()
+                      if (r < 0.5f) {
+                          c.tx = W * (0.1f + 0.8f * Random.nextFloat()); c.ty = H * (0.5f + 0.3f * Random.nextFloat()); c.goal = 0; c.mode = 1
+                      } else if (r < 0.65f) {
+                          c.tx = W * (if (Random.nextBoolean()) 0.22f else 0.58f); c.ty = H * 0.35f; c.goal = 7; c.mode = 1
+                      } else if (r < 0.75f) {
+                          c.tx = W * 0.4f; c.ty = H * 0.31f; c.goal = 6; c.mode = 1
+                      } else c.wait = 2f + Random.nextFloat() * 4f
+                  }
+
+                  private fun toggleMusic() {
+                      music = !music; mt = 0f
+                      if (music) {
+                          startAudio()
+                          for (c in cats) {
+                              if (c.mode == 6) { c.x = W * 0.4f; c.y = H * 0.32f }
+                              c.mode = 5; c.tx = fx(c.id); c.ty = H * 0.66f
+                          }
+                      } else {
+                          stopAudio()
+                          for (c in cats) { c.mode = 0; c.wait = 1f + c.id * 0.5f }
+                      }
+                  }
+
+                  private fun startAudio() {
+                      try {
+                          val sr = 22050
+                          val notes = intArrayOf(0, 4, 7, 4, 9, 7, 4, 2, 0, 4, 7, 12, 9, 7, 4, 2)
+                          val nl = sr / 4
+                          val buf = ShortArray(notes.size * nl)
+                          for (n in notes.indices) {
+                              val fr = 330.0 * 2.0.pow(notes[n] / 12.0)
+                              for (k in 0 until nl) {
+                                  val t = k.toDouble() / sr
+                                  val env = exp(-t * 6.0)
+                                  var v = sin(2 * PI * fr * t) * env * 0.35 + sin(2 * PI * fr * 2 * t) * env * 0.1
+                                  if (n % 2 == 0) v += sin(2 * PI * (45.0 + 110.0 * exp(-t * 8.0)) * t) * exp(-t * 7.0) * 0.6
+                                  buf[n * nl + k] = (v * 20000).toInt().coerceIn(-32768, 32767).toShort()
+                              }
+                          }
+                          val tr = AudioTrack(AudioManager.STREAM_MUSIC, sr, AudioFormat.CHANNEL_OUT_MONO,
+                              AudioFormat.ENCODING_PCM_16BIT, buf.size * 2, AudioTrack.MODE_STATIC)
+                          tr.write(buf, 0, buf.size)
+                          tr.setLoopPoints(0, buf.size, -1)
+                          tr.play()
+                          track = tr
+                      } catch (e: Exception) { }
+                  }
+
+                  private fun stopAudio() {
+                      try { track?.stop(); track?.release() } catch (e: Exception) { }
+                      track = null
+                  }
+
+                  // ---------- touch ----------
+                  private fun stationAt(x: Float, y: Float): Pair<Int, Int>? {
+                      val ys = floatArrayOf(0.40f, 0.47f, 0.90f)
+                      val gs = intArrayOf(2, 3, 4)
+                      for (i in 0..4) for (g in 0..2)
+                          if (abs(x - fx(i)) < W * 0.085f && abs(y - H * ys[g]) < H * 0.04f) return Pair(gs[g], i)
+                      return null
+                  }
+
+                  private fun onBox(x: Float, y: Float) = x > W * 0.74f && x < W * 0.98f && y > H * 0.10f && y < H * 0.20f
+
+                  override fun onTouchEvent(e: MotionEvent) {
+                      val x = e.x
+                      val y = e.y
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              dx0 = x; dy0 = y; moved = false
+                              drag = cats.filter { it.mode != 6 && hypot(x - it.x, y - (it.y - s * 0.9f)) < s * 1.1f }
+                                  .minByOrNull { hypot(x - it.x, y - (it.y - s * 0.9f)) }
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              val c = drag
+                              if (c != null && (moved || hypot(x - dx0, y - dy0) > 25f)) {
+                                  moved = true; c.x = x; c.y = y + s * 0.9f; c.mode = 0
+                              }
+                          }
+                          MotionEvent.ACTION_UP -> {
+                              val c = drag
+                              drag = null
+                              if (c != null && moved) {
+                                  val sp = stationAt(x, y)
+                                  if (music) { c.mode = 5; c.tx = fx(c.id); c.ty = H * 0.66f }
+                                  else if (sp != null) go(c, sp.first, sp.second)
+                                  else { c.mode = 0; c.wait = 2f }
+                              } else if (c != null) {
+                                  c.love = 1.5f
+                              } else if (onBox(x, y)) {
+                                  toggleMusic()
+                              } else if (!music) {
+                                  val sp = stationAt(x, y)
+                                  if (sp != null) go(cats[sp.second], sp.first, sp.second)
+                              }
+                          }
+                      }
+                  }
+
+                  // ---------- drawing ----------
+                  private fun draw() {
+                      var cv: Canvas? = null
+                      try {
+                          cv = surfaceHolder.lockCanvas()
+                          if (cv != null) scene(cv)
+                      } catch (e: Exception) {
+                      } finally {
+                          if (cv != null) try { surfaceHolder.unlockCanvasAndPost(cv) } catch (e: Exception) { }
+                      }
+                  }
+
+                  private fun scene(cv: Canvas) {
+                      p.textAlign = Paint.Align.CENTER
+                      p.style = Paint.Style.FILL
+                      p.shader = LinearGradient(0f, 0f, 0f, H * 0.34f, 0xFF9FD8F5.toInt(), 0xFFE3F5FF.toInt(), Shader.TileMode.CLAMP)
+                      cv.drawRect(0f, 0f, W, H * 0.34f, p)
+                      p.shader = LinearGradient(0f, H * 0.33f, 0f, H, 0xFF8BD16A.toInt(), 0xFF4E9F45.toInt(), Shader.TileMode.CLAMP)
+                      cv.drawRect(0f, H * 0.33f, W, H, p)
+                      f(0xFFFFE066.toInt()); cv.drawCircle(W * 0.1f, H * 0.05f, W * 0.07f, p)
+                      val fc = intArrayOf(0xFFFFFFFF.toInt(), 0xFFFFD34D.toInt(), 0xFFFF8FB1.toInt())
+                      for (k in 0 until 26) {
+                          f(fc[k % 3])
+                          cv.drawCircle(((k * 7919) % 1000) / 1000f * W, H * (0.36f + ((k * 3571) % 1000) / 1000f * 0.62f), W * 0.009f, p)
+                      }
+                      // house
+                      f(0xFFF2D7A6.toInt()); cv.drawRoundRect(W * 0.12f, H * 0.13f, W * 0.68f, H * 0.295f, 24f, 24f, p)
+                      f(0x22000000); for (k in 1..5) cv.drawRect(W * 0.12f, H * (0.13f + 0.0275f * k), W * 0.68f, H * (0.13f + 0.0275f * k) + 3f, p)
+                      val rp = Path()
+                      rp.moveTo(W * 0.06f, H * 0.135f); rp.lineTo(W * 0.40f, H * 0.045f); rp.lineTo(W * 0.74f, H * 0.135f); rp.close()
+                      f(0xFFB5473A.toInt()); cv.drawPath(rp, p)
+                      st(0xFF8A2F25.toInt(), 8f); cv.drawPath(rp, p)
+                      for (wx in floatArrayOf(0.17f, 0.51f)) {
+                          f(0xFF8FD0F0.toInt()); cv.drawRoundRect(W * wx, H * 0.17f, W * (wx + 0.12f), H * 0.23f, 12f, 12f, p)
+                          st(0xFFFFFFFF.toInt(), 6f); cv.drawRoundRect(W * wx, H * 0.17f, W * (wx + 0.12f), H * 0.23f, 12f, 12f, p)
+                      }
+                      val dw = W * 0.13f
+                      f(0xFF3B2A22.toInt()); cv.drawCircle(W * 0.4f, H * 0.255f, dw / 2, p)
+                      cv.drawRect(W * 0.4f - dw / 2, H * 0.255f, W * 0.4f + dw / 2, H * 0.295f, p)
+                      if (cats.any { it.mode == 6 }) {
+                          f(0xFFFFE04A.toInt())
+                          cv.drawOval(W * 0.4f - W * 0.035f, H * 0.262f, W * 0.4f - W * 0.015f, H * 0.272f, p)
+                          cv.drawOval(W * 0.4f + W * 0.015f, H * 0.262f, W * 0.4f + W * 0.035f, H * 0.272f, p)
+                      }
+                      f(0xFFC9A87C.toInt()); cv.drawRoundRect(W * 0.33f, H * 0.293f, W * 0.47f, H * 0.305f, 8f, 8f, p)
+                      // music box
+                      val mx = W * 0.76f; val my = H * 0.12f; val mw = W * 0.2f; val mh = W * 0.12f
+                      val beat = if (music) abs(sin(mt * TAU)) else 0f
+                      f(0xFF55555F.toInt()); cv.drawRect(mx + mw * 0.2f, my - 14f, mx + mw * 0.8f, my + 4f, p)
+                      f(0xFF2B2B35.toInt()); cv.drawRoundRect(mx, my, mx + mw, my + mh, 18f, 18f, p)
+                      for (sx in floatArrayOf(0.25f, 0.75f)) {
+                          f(0xFF55555F.toInt()); cv.drawCircle(mx + mw * sx, my + mh * 0.55f, mh * 0.33f * (1f + 0.12f * beat), p)
+                          f(0xFF15151A.toInt()); cv.drawCircle(mx + mw * sx, my + mh * 0.55f, mh * 0.2f * (1f + 0.2f * beat), p)
+                      }
+                      f(if (music) 0xFFFF5A5A.toInt() else 0xFF4AE08A.toInt()); cv.drawCircle(mx + mw * 0.5f, my + mh * 0.3f, mh * 0.07f, p)
+                      if (music) {
+                          p.textSize = W * 0.05f; f(0xFFFFFFFF.toInt())
+                          cv.drawText("♪", mx + mw * 0.2f, my - 20f - (mt * 60f) % 80f, p)
+                          cv.drawText("♫", mx + mw * 0.8f, my - 20f - (mt * 60f + 40f) % 80f, p)
+                      }
+                      // bowls & beds
+                      for (i in 0..4) {
+                          val c = cats[i]
+                          val x = fx(i)
+                          val bw = W * 0.06f
+                          for (r in 0..1) {
+                              val y = H * (if (r == 0) 0.40f else 0.47f)
+                              f(0x33000000); cv.drawOval(x - bw, y + bw * 0.3f, x + bw, y + bw * 0.9f, p)
+                              f(c.dark); cv.drawArc(x - bw, y - bw * 0.5f, x + bw, y + bw * 0.7f, 0f, 180f, true, p)
+                              f(c.light); cv.drawOval(x - bw, y - bw * 0.25f, x + bw, y + bw * 0.45f, p)
+                              if (r == 0) {
+                                  f(0xFF7A4A2B.toInt()); cv.drawOval(x - bw * 0.85f, y - bw * 0.15f, x + bw * 0.85f, y + bw * 0.35f, p)
+                                  f(0xFFA0653A.toInt())
+                                  for (k in 0..5) cv.drawCircle(x + (k - 2.5f) * bw * 0.28f, y + bw * (0.05f + (k % 2) * 0.1f), bw * 0.1f, p)
+                              } else {
+                                  f(0xFF58B8F2.toInt()); cv.drawOval(x - bw * 0.85f, y - bw * 0.15f, x + bw * 0.85f, y + bw * 0.35f, p)
+                                  f(0x88FFFFFF.toInt()); cv.drawOval(x - bw * 0.4f, y - bw * 0.05f, x + bw * 0.1f, y + bw * 0.1f, p)
+                              }
+                          }
+                          val by = H * 0.90f
+                          f(0x33000000); cv.drawOval(x - W * 0.09f, by - W * 0.03f, x + W * 0.09f, by + W * 0.06f, p)
+                          f(c.dark); cv.drawOval(x - W * 0.085f, by - W * 0.045f, x + W * 0.085f, by + W * 0.045f, p)
+                          f(0xFFF7DDE6.toInt()); cv.drawOval(x - W * 0.07f, by - W * 0.035f, x + W * 0.07f, by + W * 0.03f, p)
+                          f(c.body); cv.drawOval(x - W * 0.07f, by - W * 0.035f, x - W * 0.035f, by - W * 0.005f, p)
+                      }
+                      for (c in cats.sortedBy { it.y }) if (c.mode != 6) drawCat(cv, c)
+                  }
+
+                  private fun drawCat(cv: Canvas, c: Cat) {
+                      val s = this.s
+                      val moving = c.mode == 1 || (c.mode == 5 && hypot(c.tx - c.x, c.ty - c.y) > 6f)
+                      val dancing = c.mode == 5 && !moving
+                      val hop = if (dancing) abs(sin(mt * TAU)) * s * 0.35f else 0f
+                      val tilt = if (dancing) sin(mt * TAU / 2f) * 9f else 0f
+                      val lift = if (c === drag) s * 0.3f else 0f
+                      cv.save()
+                      cv.translate(c.x, c.y - lift)
+                      f(0x40000000); cv.drawOval(-s * 0.95f, -s * 0.14f, s * 0.95f, s * 0.14f, p)
+                      cv.translate(0f, -hop)
+                      cv.rotate(tilt)
+                      cv.scale(c.dir, 1f)
+                      if (c.mode == 4) {
+                          cv.scale(1f, 1f + sin(c.t * 2f) * 0.03f)
+                          st(c.body, s * 0.2f); cv.drawArc(-s * 0.95f, -s * 0.6f, s * 0.7f, s * 0.15f, 20f, 150f, false, p)
+                          p.style = Paint.Style.FILL
+                          p.shader = RadialGradient(0f, -s * 0.5f, s, c.body, c.dark, Shader.TileMode.CLAMP)
+                          cv.drawOval(-s * 0.95f, -s * 0.8f, s * 0.95f, 0f, p)
+                          p.shader = null
+                          st(c.dark, s * 0.07f)
+                          for (lx in floatArrayOf(-0.6f, -0.35f, -0.1f, 0.15f)) cv.drawLine(lx * s, -s * 0.78f, (lx - 0.05f) * s, -s * 0.55f, p)
+                          head(cv, c, s * 0.62f, -s * 0.42f, 0.85f, true)
+                      } else {
+                          val eat = c.mode == 2 || c.mode == 3
+                          val wag = sin(c.t * (if (dancing) 12f else 3f)) * s * 0.25f
+                          val ex = -s * 1.15f + wag
+                          val ey = -s * 1.55f
+                          val tp = Path()
+                          tp.moveTo(-s * 0.7f, -s * 0.8f); tp.quadTo(-s * 1.45f, -s * 0.7f, ex, ey)
+                          st(c.body, s * 0.2f); cv.drawPath(tp, p)
+                          f(c.dark); cv.drawCircle(ex, ey, s * 0.11f, p)
+                          val lxs = floatArrayOf(-0.55f, -0.3f, 0.45f, 0.7f)
+                          for (k in 0..3) {
+                              val far = k == 1 || k == 3
+                              val off = if (moving) sin(c.t * 11f + k * 1.6f) * s * 0.14f else 0f
+                              val lx = lxs[k] * s + off
+                              f(if (far) c.dark else c.body)
+                              cv.drawRoundRect(lx - s * 0.1f, -s * 0.7f, lx + s * 0.1f, -s * 0.05f, s * 0.08f, s * 0.08f, p)
+                              f(c.light); cv.drawOval(lx - s * 0.13f, -s * 0.1f, lx + s * 0.14f, s * 0.03f, p)
+                          }
+                          p.style = Paint.Style.FILL
+                          p.shader = RadialGradient(0f, -s * 1.1f, s, c.body, c.dark, Shader.TileMode.CLAMP)
+                          cv.drawOval(-s * 0.95f, -s * 1.35f, s * 0.8f, -s * 0.55f, p)
+                          p.shader = null
+                          f((c.light and 0x00FFFFFF) or 0xAA000000.toInt()); cv.drawOval(-s * 0.6f, -s * 0.85f, s * 0.5f, -s * 0.55f, p)
+                          st(c.dark, s * 0.07f)
+                          for (lx in floatArrayOf(-0.55f, -0.3f, -0.05f, 0.2f)) cv.drawLine(lx * s, -s * 1.27f, (lx - 0.06f) * s, -s * 1.02f, p)
+                          val drop = if (eat) s * 0.55f + sin(c.t * 8f) * s * 0.03f else 0f
+                          head(cv, c, s * (0.82f + (if (eat) 0.12f else 0f)), -s * 1.4f + drop, 1f, eat)
+                      }
+                      cv.restore()
+                      val top = c.y - s * 2.3f
+                      p.textSize = s * 0.5f
+                      if (c.mode == 4) {
+                          f(0xFF3A4A8C.toInt())
+                          cv.drawText("Z", c.x + s * 0.7f, c.y - s * (0.9f + (c.t % 2f) * 0.4f), p)
+                          p.textSize = s * 0.35f; cv.drawText("z", c.x + s * 1.0f, c.y - s * (1.2f + (c.t % 2f) * 0.4f), p)
+                      }
+                      if (c.love > 0f) { p.textSize = s * 0.6f; f(0xFFFF4D6D.toInt()); cv.drawText("❤", c.x, top - (1.5f - c.love) * s * 0.8f, p) }
+                      else if (c.mode == 0 || c.mode == 1) {
+                          if (c.hunger > 0.7f) cv.drawText("🍗", c.x, top, p)
+                          else if (c.thirst > 0.7f) cv.drawText("💧", c.x, top, p)
+                          else if (c.sleepy > 0.7f) cv.drawText("💤", c.x, top, p)
+                      }
+                  }
+
+                  private fun head(cv: Canvas, c: Cat, hx: Float, hy: Float, k: Float, shut: Boolean) {
+                      val s = this.s
+                      cv.save(); cv.translate(hx, hy); cv.scale(k, k)
+                      for (sd in floatArrayOf(-1f, 1f)) {
+                          val e = Path()
+                          e.moveTo(sd * 0.5f * s, -0.2f * s); e.lineTo(sd * 0.42f * s, -0.78f * s); e.lineTo(sd * 0.08f * s, -0.42f * s); e.close()
+                          f(c.body); cv.drawPath(e, p)
+                          val e2 = Path()
+                          e2.moveTo(sd * 0.4f * s, -0.3f * s); e2.lineTo(sd * 0.38f * s, -0.62f * s); e2.lineTo(sd * 0.17f * s, -0.42f * s); e2.close()
+                          f(0xFFF2A0B0.toInt()); cv.drawPath(e2, p)
+                      }
+                      p.style = Paint.Style.FILL
+                      p.shader = RadialGradient(-0.1f * s, -0.15f * s, 0.7f * s, c.body, c.dark, Shader.TileMode.CLAMP)
+                      cv.drawOval(-0.55f * s, -0.5f * s, 0.55f * s, 0.42f * s, p)
+                      p.shader = null
+                      st(c.dark, s * 0.05f)
+                      for (x in floatArrayOf(-0.12f, 0f, 0.12f)) cv.drawLine(x * s, -0.5f * s, x * s, -0.34f * s, p)
+                      f(c.light); cv.drawOval(-0.26f * s, 0.0f, 0.26f * s, 0.36f * s, p)
+                      val z = shut || (c.t % 4f) < 0.12f
+                      for (sd in floatArrayOf(-1f, 1f)) {
+                          val x = sd * 0.24f * s
+                          val y = -0.1f * s
+                          if (z) {
+                              st(0xFF222222.toInt(), s * 0.045f); cv.drawArc(x - 0.1f * s, y - 0.06f * s, x + 0.1f * s, y + 0.1f * s, 200f, 140f, false, p)
+                          } else {
+                              f(0xFFFFFFFF.toInt()); cv.drawOval(x - 0.13f * s, y - 0.14f * s, x + 0.13f * s, y + 0.14f * s, p)
+                              f(0xFF7BD34B.toInt()); cv.drawOval(x - 0.11f * s, y - 0.13f * s, x + 0.11f * s, y + 0.13f * s, p)
+                              f(0xFF101010.toInt()); cv.drawOval(x - 0.035f * s, y - 0.12f * s, x + 0.035f * s, y + 0.12f * s, p)
+                              f(0xFFFFFFFF.toInt()); cv.drawCircle(x - 0.04f * s, y - 0.05f * s, 0.03f * s, p)
+                          }
+                      }
+                      val n = Path()
+                      n.moveTo(-0.06f * s, 0.07f * s); n.lineTo(0.06f * s, 0.07f * s); n.lineTo(0f, 0.14f * s); n.close()
+                      f(0xFFE88596.toInt()); cv.drawPath(n, p)
+                      st(0xFF553333.toInt(), s * 0.03f)
+                      cv.drawArc(-0.12f * s, 0.1f * s, 0f, 0.22f * s, 0f, 160f, false, p)
+                      cv.drawArc(0f, 0.1f * s, 0.12f * s, 0.22f * s, 20f, 160f, false, p)
+                      st(0xAAFFFFFF.toInt(), s * 0.02f)
+                      for (sd in floatArrayOf(-1f, 1f)) for (j in -1..1)
+                          cv.drawLine(sd * 0.25f * s, (0.15f + j * 0.04f) * s, sd * 0.7f * s, (0.1f + j * 0.1f) * s, p)
+                      cv.restore()
+                  }
+              }
+          }
+          EOF
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CatHouse-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
